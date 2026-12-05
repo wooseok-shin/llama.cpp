@@ -5810,6 +5810,17 @@ struct test_ssm_scan : public test_case {
     }
 };
 
+struct test_ssm_scan_graph : public test_ssm_scan {
+    using test_ssm_scan::test_ssm_scan;
+
+    bool run_whole_graph() override { return true; }
+    bool deterministic(ggml_backend_t backend) override {
+        // Repeat the same graph to cover capture and replay on CUDA.
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        return strcmp(name, "CUDA") == 0;
+    }
+};
+
 struct test_ssm_scan_rollback : public test_case {
     const ggml_type type;
 
@@ -13688,6 +13699,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
 
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
+    test_cases.emplace_back(new test_ssm_scan_graph(GGML_TYPE_F32, 16, 1, 1536, 1, 513, 1)); // Mamba-1 single-sequence prefill
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 32, 4)); // Zamba2 (real hparams: d_inner=7168, dt_rank=112, n_group=2 -> head_dim=7168/112=64)
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 1, 1)); // Zamba2 decode (single-token, matches real per-token decode workload)
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 128, 8, 1, 1)); // Nemotron-3-Puzzle decode (scan path, unused warp in last block)

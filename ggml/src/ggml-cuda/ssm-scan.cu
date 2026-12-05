@@ -65,6 +65,7 @@ __global__ void __launch_bounds__(splitD, 1)
     const int stride_C = src5_nb2 / sizeof(float);
     const int stride_y = d_inner;
 
+    constexpr bool single_warp = splitD == ggml_cuda_get_physical_warp_size();
     float regA[N];
     float regs0[N];
 
@@ -98,12 +99,19 @@ __global__ void __launch_bounds__(splitD, 1)
 #pragma unroll
     for (size_t i = 0; i < L; i++)
     {
-        if (threadIdx.x < N)
-        {
-            smemB[threadIdx.x] = B_block[i * stride_B + threadIdx.x];
-            smemC[threadIdx.x] = C_block[i * stride_C + threadIdx.x];
+        float b = 0.0f;
+        float c = 0.0f;
+        if (threadIdx.x < N) {
+            b = B_block[i * stride_B + threadIdx.x];
+            c = C_block[i * stride_C + threadIdx.x];
+            if constexpr (!single_warp) {
+                smemB[threadIdx.x] = b;
+                smemC[threadIdx.x] = c;
+            }
         }
-        __syncthreads();
+        if constexpr (!single_warp) {
+            __syncthreads();
+        }
 
         float dt_soft_plus = dt_block[i * stride_dt + threadIdx.x];
         if (dt_soft_plus <= 20.0f)
@@ -116,15 +124,22 @@ __global__ void __launch_bounds__(splitD, 1)
 #pragma unroll
         for (size_t n = 0; n < N; n++)
         {
-            float state = regs0[n] * expf(dt_soft_plus * regA[n]) + smemB[n] * x_dt;
-            sumf += state * smemC[n];
+            const float bn = single_warp ? ggml_cuda_shfl(b, n) : smemB[n];
+            const float cn = single_warp ? ggml_cuda_shfl(c, n) : smemC[n];
+            float state = regs0[n] * expf(dt_soft_plus * regA[n]) + bn * x_dt;
+            sumf += state * cn;
             regs0[n] = state;
         }
         y_block[i * stride_y + threadIdx.x] = sumf;
-        __syncthreads();
+        if constexpr (!single_warp) {
+            __syncthreads();
+        }
     }
 
 #ifdef USE_CUB
+    if constexpr (single_warp) {
+        __syncthreads();
+    }
     BlockStore(cub_temp_storage.store_temp).Store(s_block, regs0);
 #else
     const int stride_s = stride_s0;
@@ -359,12 +374,27 @@ static void ssm_scan_f32_cuda(const float * src0, const float * src1, const floa
                 src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2,
                 src3_nb1, src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_off, n_head, n_tok);
                 break;
-            default:
+            default: {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                constexpr int prefill_threads = WARP_SIZE;
+                if (n_tok >= 512 && n_seq == 1 &&
+                        ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_BLACKWELL) {
+                    const dim3 prefill_blocks(n_seq, n_head / prefill_threads, 1);
+                    // PDL slows down direct launches of this kernel.
+                    ssm_scan_f32<prefill_threads, 16, 0><<<prefill_blocks, prefill_threads, 0, stream>>>(
+                        src0, src1, src2, src3, src4, src5, src6, dst,
+                        src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2,
+                        src3_nb1, src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_off, n_head, n_tok);
+                    CUDA_CHECK(cudaGetLastError());
+                    break;
+                }
+#endif
                 ggml_cuda_kernel_launch(ssm_scan_f32<threads, 16, 0>, launch_params,
                     src0, src1, src2, src3, src4, src5, src6, dst,
-                src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2,
-                src3_nb1, src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_off, n_head, n_tok);
+                    src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2,
+                    src3_nb1, src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_off, n_head, n_tok);
                 break;
+            }
             }
         } else {
             GGML_ABORT("doesn't support d_state!=16.");
